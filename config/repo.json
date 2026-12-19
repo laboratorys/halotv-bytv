@@ -11,7 +11,7 @@
   },
 
   "fork": {
-    "owner": "YOUR_GITHUB_NAME",
+    "owner": "laboratorys",
     "repo": "halotv-bytv",
     "release_tag_prefix": "v",
     "release_tag_suffix": "-bytv",
