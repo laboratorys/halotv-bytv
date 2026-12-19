@@ -111,7 +111,16 @@ jobs:
           distribution: temurin
           java-version: ${{ env.JAVA_VERSION }}
 
-      - uses: android-actions/setup-android@v3
+      # ubuntu-latest 已预装完整 Android SDK（含 cmdline-tools/build-tools/platforms）且
+      # licenses 已接受。setup-android@v3 会尝试安装已废弃的 `tools` 包导致失败，故移除。
+      - name: 确认 Android SDK 环境（runner 预装）
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          echo "--- build-tools ---"
+          ls -d "$ANDROID_SDK_ROOT"/build-tools/* 2>/dev/null || echo "警告: 未找到 build-tools"
+          echo "--- platforms ---"
+          ls -d "$ANDROID_SDK_ROOT"/platforms/* 2>/dev/null | tail -5 || echo "警告: 未找到 platforms"
 
       - name: 读取仓库配置
         id: cfg
