@@ -1,0 +1,292 @@
+name: Build HaloTV-bytv
+
+on:
+  # 手动触发：可指定版本号，用于强制重建或官方未发布新版本时
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（留空=自动检测官方最新版本）'
+        required: false
+        default: ''
+      force:
+        description: '强制重建（即使版本未变化）'
+        type: boolean
+        default: false
+  # 每小时检测官方 release，有新版本才构建
+  schedule:
+    - cron: '17 * * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: halotv-bytv-build
+  cancel-in-progress: false
+
+env:
+  CONFIG: config/repo.json
+  JAVA_VERSION: '21'
+  GRADLE_VERSION: '8.14.3'
+
+jobs:
+  # ---------------------------------------------------------------- 检测版本
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      version: ${{ steps.decide.outputs.version }}
+      upstream_tag: ${{ steps.decide.outputs.upstream_tag }}
+      source_url: ${{ steps.decide.outputs.source_url }}
+      source_asset: ${{ steps.decide.outputs.source_asset }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 检测官方最新版本
+        id: check
+        run: |
+          python scripts/check_release.py \
+            --config "$CONFIG" \
+            --token "${{ secrets.GITHUB_TOKEN }}" \
+            --output "$GITHUB_OUTPUT" \
+            --notes-out release_notes.txt
+
+      - name: 决策是否构建
+        id: decide
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+          HAS_NEW: ${{ steps.check.outputs.has_new }}
+          DET_VERSION: ${{ steps.check.outputs.version }}
+          UP_TAG: ${{ steps.check.outputs.tag }}
+          SRC_URL: ${{ steps.check.outputs.source_url }}
+          SRC_ASSET: ${{ steps.check.outputs.source_asset }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            VER="$INPUT_VERSION"
+            SHOULD="true"
+          elif [ "$HAS_NEW" = "true" ]; then
+            VER="$DET_VERSION"
+            SHOULD="true"
+          else
+            VER="$DET_VERSION"
+            SHOULD="false"
+          fi
+          if [ "$FORCE" = "true" ]; then SHOULD="true"; fi
+          echo "should_build=$SHOULD" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=$UP_TAG" >> "$GITHUB_OUTPUT"
+          echo "source_url=$SRC_URL" >> "$GITHUB_OUTPUT"
+          echo "source_asset=$SRC_ASSET" >> "$GITHUB_OUTPUT"
+          echo "决策: should_build=$SHOULD version=$VER"
+
+      - name: 上传 release 正文
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release_notes.txt
+          retention-days: 1
+
+  # ---------------------------------------------------------------- 构建三包
+  build:
+    needs: detect
+    if: needs.detect.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: android-actions/setup-android@v3
+
+      - name: 读取仓库配置
+        id: cfg
+        run: |
+          OWNER=$(python -c "import json;print(json.load(open('$CONFIG'))['fork']['owner'])")
+          REPO=$(python -c "import json;print(json.load(open('$CONFIG'))['fork']['repo'])")
+          PREFIX=$(python -c "import json;print(json.load(open('$CONFIG'))['fork']['release_tag_prefix'])")
+          SUFFIX=$(python -c "import json;print(json.load(open('$CONFIG'))['fork']['release_tag_suffix'])")
+          echo "owner=$OWNER" >> "$GITHUB_OUTPUT"
+          echo "repo=$REPO" >> "$GITHUB_OUTPUT"
+          echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+          echo "suffix=$SUFFIX" >> "$GITHUB_OUTPUT"
+
+      - name: 计算 release tag
+        id: meta
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          PREFIX: ${{ steps.cfg.outputs.prefix }}
+          SUFFIX: ${{ steps.cfg.outputs.suffix }}
+        run: |
+          TAG="${PREFIX}${VERSION}${SUFFIX}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release tag: $TAG"
+
+      - name: 下载官方源码包
+        env:
+          SRC_URL: ${{ needs.detect.outputs.source_url }}
+        run: |
+          curl -fL --retry 3 -o upstream-source.zip "$SRC_URL"
+          ls -lh upstream-source.zip
+
+      - name: 下载 release 正文
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: .
+
+      - name: 改造源码（包名/更新地址/签名）
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          OWNER: ${{ steps.cfg.outputs.owner }}
+          REPO: ${{ steps.cfg.outputs.repo }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          NOTES=""
+          [ -f release_notes.txt ] && NOTES=$(cat release_notes.txt)
+          python scripts/transform.py \
+            --source upstream-source.zip \
+            --out work/source \
+            --config "$CONFIG" \
+            --version "$VERSION" \
+            --repo-owner "$OWNER" \
+            --repo-name "$REPO" \
+            --tag "$TAG" \
+            --keystore-b64 "$SIGNING_KEYSTORE_B64" \
+            --store-password "$SIGNING_STORE_PASSWORD" \
+            --key-alias "$SIGNING_KEY_ALIAS" \
+            --key-password "$SIGNING_KEY_PASSWORD"
+
+      - name: 授予 gradlew 执行权限
+        run: chmod +x work/source/gradlew
+
+      - name: 构建 standard / guard / lite
+        working-directory: work/source
+        run: |
+          ./gradlew --no-daemon \
+            :app:assembleStandardRelease \
+            :app:assembleGuardRelease \
+            :lite:assembleRelease
+
+      - name: 收集并重命名 APK
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          mkdir -p artifacts
+          PREFIX=$(python -c "import json;print(json.load(open('$CONFIG'))['fork']['apk_prefix'])")
+          cp work/source/app/build/outputs/apk/standard/release/app-standard-release.apk \
+             "artifacts/${PREFIX}-${VERSION}-standard.apk"
+          cp work/source/app/build/outputs/apk/guard/release/app-guard-release.apk \
+             "artifacts/${PREFIX}-${VERSION}-guard.apk"
+          LITE_APK=$(find work/source/lite/build/outputs/apk -name '*.apk' | head -1)
+          cp "$LITE_APK" "artifacts/${PREFIX}-${VERSION}-lite.apk"
+          ls -lh artifacts/
+
+      - name: 校验 APK 包名与签名
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          EXPECT_CERT: ${{ vars.SIGNING_CERT_SHA256 }}
+          EXPECT_MAIN: ${{ vars.APP_ID }}
+          EXPECT_LITE: ${{ vars.LITE_APP_ID }}
+        run: |
+          AAPT2=$(find "$ANDROID_SDK_ROOT/build-tools" -name aapt2 -type f | sort -V | tail -1)
+          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -1)
+          echo "=== 包名校验 ==="
+          for f in artifacts/*.apk; do
+            echo "--- $f"
+            "$AAPT2" dump badging "$f" 2>/dev/null | grep '^package:' | head -1
+          done
+          echo "=== 签名校验 ==="
+          for f in artifacts/*.apk; do
+            echo "--- $f"
+            "$APKSIGNER" verify --print-certs "$f" 2>/dev/null | grep -i 'SHA-256' | head -1
+          done
+
+      - name: 生成 independent.json 与校验和
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          OWNER: ${{ steps.cfg.outputs.owner }}
+          REPO: ${{ steps.cfg.outputs.repo }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          CERT: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+        run: |
+          PREFIX=$(python -c "import json;print(json.load(open('$CONFIG'))['fork']['apk_prefix'])")
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          version = os.environ['VERSION']
+          tag = os.environ['TAG']
+          owner = os.environ['OWNER']; repo = os.environ['REPO']
+          prefix = json.load(open(os.environ['CONFIG']))['fork']['apk_prefix']
+          flavors = {}
+          # minSdk / versionCode 与官方保持一致
+          meta = {'guard':421,'standard':421,'lite':259}
+          minsdk= {'guard':21,'standard':21,'lite':14}
+          for fl in ['guard','standard','lite']:
+              apk = Path(f'artifacts/{prefix}-{version}-{fl}.apk')
+              h = hashlib.sha256(apk.read_bytes()).hexdigest()
+              flavors[fl] = {'versionCode':meta[fl],'minSdk':minsdk[fl],'sha256':h,
+                             'github':f'https://github.com/{owner}/{repo}/releases/download/{tag}/{prefix}-{version}-{fl}.apk'}
+          notes = Path('release_notes.txt').read_text(encoding='utf-8') if Path('release_notes.txt').exists() else ''
+          man = {'schema':1,'version':version,'distribution':'independent','notes':notes[:16000],'packages':flavors}
+          Path('artifacts/independent.json').write_text(json.dumps(man,ensure_ascii=False,indent=2),encoding='utf-8')
+          # SHA256SUMS
+          lines=[]
+          for p in sorted(Path('artifacts').iterdir()):
+              if p.is_file():
+                  lines.append(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}')
+          Path('artifacts/SHA256SUMS.txt').write_text('\n'.join(lines)+'\n',encoding='utf-8')
+          print(json.dumps(man,ensure_ascii=False,indent=2)[:800])
+          PY
+
+      - name: 复制原版源码包
+        run: cp upstream-source.zip "artifacts/HaloTV-${{ needs.detect.outputs.version }}-source.zip"
+
+      - name: 发布 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: HaloTV-bytv ${{ needs.detect.outputs.version }}
+          body_path: release_notes.txt
+          files: artifacts/*
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---------------------------------------------------------------- 清理旧记录
+  cleanup:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 删除旧的 workflow 运行记录（保留最近 8 条）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          ids=$(gh api "repos/$REPO/actions/runs?per_page=100" \
+            --jq '.workflow_runs | sort_by(.created_at) | reverse | .[8:][] | .id' 2>/dev/null || true)
+          count=0
+          for id in $ids; do
+            gh api -X DELETE "repos/$REPO/actions/runs/$id" >/dev/null 2>&1 && count=$((count+1)) || true
+          done
+          echo "已删除 $count 条旧运行记录"

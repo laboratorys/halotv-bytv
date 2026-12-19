@@ -1,0 +1,13 @@
+# 绝不提交私钥与还原出的源码
+keys/*.jks
+work/
+upstream-source.zip
+artifacts/
+release_notes.txt
+
+# Python / Gradle
+__pycache__/
+*.pyc
+.gradle/
+.kotlin/
+*.log

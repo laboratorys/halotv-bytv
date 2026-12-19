@@ -1,0 +1,45 @@
+{
+  "_comment": "唯一需要你按实际情况修改的配置文件。CI 与 TV 端切换 APP 都读取这里的约定。",
+
+  "upstream": {
+    "owner": "Null9797",
+    "repo": "halo-tv",
+    "release_tag": "v5.0-halo",
+    "release_api": "https://api.github.com/repos/Null9797/halo-tv/releases/latest",
+    "source_asset": "HaloTV-5.0-source.zip",
+    "version": "5.0"
+  },
+
+  "fork": {
+    "owner": "YOUR_GITHUB_NAME",
+    "repo": "halotv-bytv",
+    "release_tag_prefix": "v",
+    "release_tag_suffix": "-bytv",
+    "apk_prefix": "HaloTV-bytv"
+  },
+
+  "identity": {
+    "app_id": "com.bytv.launcher",
+    "lite_app_id": "com.bytv.launcher",
+    "_app_id_note": "三包统一为白名单包名 com.bytv.launcher（互斥安装，按 flavor 单独在线更新）；脚本先替换 .lite 再替换主包名，避免误伤",
+    "old_app_id": "app.halotv.launcher",
+    "old_lite_app_id": "app.halotv.launcher.lite"
+  },
+
+  "signing": {
+    "cert_sha256": "a2fa632df585364dec5c6d8087d5a68e315b59400bda4e22f06ebade937c4398",
+    "_cert_note": "必须与 CI keystore 的 SHA-256 完全一致，否则 TV 端更新校验失败",
+    "keystore_secret": "SIGNING_KEYSTORE_B64",
+    "store_password_secret": "SIGNING_STORE_PASSWORD",
+    "key_alias_secret": "SIGNING_KEY_ALIAS",
+    "key_password_secret": "SIGNING_KEY_PASSWORD"
+  },
+
+  "flavors": ["guard", "standard", "lite"],
+
+  "desktop": {
+    "xiaomi_home_package": "com.mitv.tvhome",
+    "xiaomi_home_activity": "com.mitv.tvhome/.MainActivityUserMode",
+    "halotv_home_activity": "com.bytv.launcher/app.orchard.tv.MainActivity"
+  }
+}
