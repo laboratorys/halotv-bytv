@@ -18,6 +18,15 @@
     "apk_prefix": "HaloTV-bytv"
   },
 
+  "cnb": {
+    "host": "cnb.cool",
+    "owner": "libs_repo",
+    "repo": "halotv-bytv",
+    "branch": "main",
+    "_note": "TV 端更新/下载只走 CNB raw 直链 https://{host}/{owner}/{repo}/-/git/raw/{branch}/{file}；仓库须为 Public 才能匿名下载；CI 用 Secret CNB_TOKEN push",
+    "token_secret": "CNB_TOKEN"
+  },
+
   "identity": {
     "app_id": "com.bytv.launcher",
     "lite_app_id": "com.bytv.launcher",

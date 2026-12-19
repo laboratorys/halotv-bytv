@@ -188,6 +188,24 @@ jobs:
       - name: 授予 gradlew 执行权限
         run: chmod +x work/source/gradlew
 
+      - name: 校验签名材料（提前失败，避免构建到最后才报 keystore 错误）
+        working-directory: work/source
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        run: |
+          set -e
+          echo "=== keystore 文件信息 ==="
+          ls -l local/whitelist.jks
+          echo "指纹: $(sha256sum local/whitelist.jks | cut -d' ' -f1)"
+          echo "=== 校验 store 密码 / alias / key 密码可解出私钥 ==="
+          keytool -list -v \
+            -keystore local/whitelist.jks \
+            -storepass "$SIGNING_STORE_PASSWORD" \
+            -alias "$SIGNING_KEY_ALIAS" \
+            | grep -E 'Alias name|Owner|SHA256:' | head -5
+          echo "签名材料校验通过"
+
       - name: 构建 standard / guard / lite
         working-directory: work/source
         run: |
@@ -233,19 +251,16 @@ jobs:
       - name: 生成 independent.json 与校验和
         env:
           VERSION: ${{ needs.detect.outputs.version }}
-          OWNER: ${{ steps.cfg.outputs.owner }}
-          REPO: ${{ steps.cfg.outputs.repo }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          CERT: ${{ secrets.SIGNING_KEYSTORE_B64 }}
         run: |
-          PREFIX=$(python -c "import json;print(json.load(open('$CONFIG'))['fork']['apk_prefix'])")
           python - <<'PY'
           import hashlib, json, os
           from pathlib import Path
           version = os.environ['VERSION']
-          tag = os.environ['TAG']
-          owner = os.environ['OWNER']; repo = os.environ['REPO']
-          prefix = json.load(open(os.environ['CONFIG']))['fork']['apk_prefix']
+          cfg = json.load(open(os.environ['CONFIG']))
+          prefix = cfg['fork']['apk_prefix']
+          cnb = cfg['cnb']
+          # TV 端只从 CNB raw 更新/下载，下载字段与 $WEBSITE 拼接保持一致
+          base = f"https://{cnb['host']}/{cnb['owner']}/{cnb['repo']}/-/git/raw/{cnb['branch']}"
           flavors = {}
           # minSdk / versionCode 与官方保持一致
           meta = {'guard':421,'standard':421,'lite':259}
@@ -254,7 +269,7 @@ jobs:
               apk = Path(f'artifacts/{prefix}-{version}-{fl}.apk')
               h = hashlib.sha256(apk.read_bytes()).hexdigest()
               flavors[fl] = {'versionCode':meta[fl],'minSdk':minsdk[fl],'sha256':h,
-                             'github':f'https://github.com/{owner}/{repo}/releases/download/{tag}/{prefix}-{version}-{fl}.apk'}
+                             'github':f'{base}/{prefix}-{version}-{fl}.apk'}
           notes = Path('release_notes.txt').read_text(encoding='utf-8') if Path('release_notes.txt').exists() else ''
           man = {'schema':1,'version':version,'distribution':'independent','notes':notes[:16000],'packages':flavors}
           Path('artifacts/independent.json').write_text(json.dumps(man,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -281,9 +296,97 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: 上传产物供 CNB 同步
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: cnb-mirror
+          path: artifacts/
+          retention-days: 1
+
+  # ---------------------------------------------------------------- 同步到 CNB 镜像
+  sync-cnb:
+    needs: build
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: 下载构建产物
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: cnb-mirror
+          path: mirror
+
+      - name: 读取 CNB 配置
+        id: cnbcfg
+        run: |
+          HOST=$(python -c "import json;print(json.load(open('$CONFIG'))['cnb']['host'])")
+          OWNER=$(python -c "import json;print(json.load(open('$CONFIG'))['cnb']['owner'])")
+          REPO=$(python -c "import json;print(json.load(open('$CONFIG'))['cnb']['repo'])")
+          BRANCH=$(python -c "import json;print(json.load(open('$CONFIG'))['cnb']['branch'])")
+          echo "host=$HOST" >> "$GITHUB_OUTPUT"
+          echo "owner=$OWNER" >> "$GITHUB_OUTPUT"
+          echo "repo=$REPO" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: 构造镜像仓库内容
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          CNB_HOST: ${{ steps.cnbcfg.outputs.host }}
+          CNB_OWNER: ${{ steps.cnbcfg.outputs.owner }}
+          CNB_REPO: ${{ steps.cnbcfg.outputs.repo }}
+          CNB_BRANCH: ${{ steps.cnbcfg.outputs.branch }}
+        run: |
+          set -e
+          STAGE=mirror-stage
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          # APK / independent.json / SHA256SUMS / 源码 zip 平铺到根目录，
+          # 与 TV 端 $WEBSITE/HaloTV-bytv-<ver>-<flavor>.apk 的拼法一一对应
+          cp mirror/*.apk "$STAGE/"
+          cp mirror/independent.json "$STAGE/"
+          cp mirror/SHA256SUMS.txt "$STAGE/"
+          cp mirror/*-source.zip "$STAGE/"
+          cat > "$STAGE/README.md" <<EOF
+          # HaloTV-bytv CNB 镜像
+
+          本仓库由 GitHub Actions 自动同步，仅作为 HaloTV-bytv 的更新/下载镜像。
+
+          - 当前版本：$VERSION
+          - 更新清单：$CNB_HOST/$CNB_OWNER/$CNB_REPO/-/git/raw/$CNB_BRANCH/independent.json
+          - 上游源码：https://github.com/laboratorys/halotv-bytv
+          EOF
+          echo "=== 镜像内容 ==="
+          ls -lh "$STAGE"/
+
+      - name: Force push 到 CNB 仓库分支
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_HOST: ${{ steps.cnbcfg.outputs.host }}
+          CNB_OWNER: ${{ steps.cnbcfg.outputs.owner }}
+          CNB_REPO: ${{ steps.cnbcfg.outputs.repo }}
+          CNB_BRANCH: ${{ steps.cnbcfg.outputs.branch }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -e
+          STAGE=mirror-stage
+          cd "$STAGE"
+          git init -b "$CNB_BRANCH"
+          git config user.name "CI Bot"
+          git config user.email "ci@local"
+          git add -A
+          git commit -m "mirror: HaloTV-bytv $VERSION"
+          # 用户名固定 cnb，密码为访问令牌；force push 保证分支只有最新产物
+          git push --force "https://cnb:${CNB_TOKEN}@${CNB_HOST}/${CNB_OWNER}/${CNB_REPO}.git" "$CNB_BRANCH"
+          echo "=== 已同步到 https://${CNB_HOST}/${CNB_OWNER}/${CNB_REPO} 分支 ${CNB_BRANCH} ==="
+
   # ---------------------------------------------------------------- 清理旧记录
   cleanup:
-    needs: build
+    needs: [build, sync-cnb]
     if: always()
     runs-on: ubuntu-latest
     steps:

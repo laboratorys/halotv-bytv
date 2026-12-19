@@ -67,7 +67,13 @@ def read_text(p: Path) -> str:
 
 
 def apply_replacements(src_root: Path, cfg: dict, owner: str, repo: str) -> dict:
-    """对所有源码文件做字符串替换，返回每个文件命中的规则计数汇总。"""
+    """对所有源码文件做字符串替换，返回每个文件命中的规则计数汇总。
+
+    更新/下载统一走 CNB raw 直链（用户选择「只用 CNB」）：
+      WEBSITE = https://{cnb.host}/{cnb.owner}/{cnb.repo}/-/git/raw/{cnb.branch}
+    APK 主路径拼成 $WEBSITE/HaloTV-bytv-{version}-{flavor}.apk（去掉了 /updates/）。
+    independent.json 下载字段也指向同一 CNB raw 前缀。
+    """
     ident = cfg["identity"]
     old_main = ident["old_app_id"]
     old_lite = ident["old_lite_app_id"]
@@ -75,10 +81,15 @@ def apply_replacements(src_root: Path, cfg: dict, owner: str, repo: str) -> dict
     new_lite = ident["lite_app_id"]
     cert = cfg["signing"]["cert_sha256"]
 
-    gh = f"https://github.com/{owner}/{repo}"
-    api = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
-    downloads = f"{gh}/releases/download"          # 带 tag 的精确下载路径
-    website = f"{gh}/releases/latest/download"     # 免 tag 的 latest 下载路径（供 independent.json/apk 主路径）
+    cnb = cfg["cnb"]
+    cnb_host = cnb["host"]
+    cnb_owner = cnb["owner"]
+    cnb_repo = cnb["repo"]
+    cnb_branch = cnb["branch"]
+    # TV 端 WEBSITE 常量：CNB raw 基址，APK/JSON 直接放在分支根目录
+    website = f"https://{cnb_host}/{cnb_owner}/{cnb_repo}/-/git/raw/{cnb_branch}"
+    # mirror 校验用的 releases 前缀也改成 CNB raw，使 independent.json 的下载字段可通过校验
+    releases_page = website
 
     upstream = cfg["upstream"]
     up_owner, up_repo = upstream["owner"], upstream["repo"]
@@ -93,22 +104,25 @@ def apply_replacements(src_root: Path, cfg: dict, owner: str, repo: str) -> dict
         (old_main, new_main),
         # --- 签名证书：把官方所有已知证书替换为自有证书 ---
         ("ed28a19770dac5f926e7adf27224f05dd07d1a6dd54af89fc663bbcf102c41dd", cert),
-        # --- 更新地址：API ---
-        (up_api, api),
-        # --- 更新地址：带 tag 的下载前缀（校验用，必须先于通用 releases 替换）---
-        (f"{up_gh}/releases/download", downloads),
+        # --- 更新地址：API（GitHub API 备路径）改为 CNB raw 基址 ---
+        # 官方 readLatestRelease() 读 JSON 后校验 browser_download_url 前缀为
+        # https://github.com/Null9797/halo-tv/releases/download/ —— 这条校验下面会改成 CNB。
+        (up_api, f"{website}/independent.json"),
         # --- 更新地址：网站（independent.json 与 APK 主路径）---
         (up_website, website),
-        # --- 更新地址：GitHub releases 页面 ---
-        (up_gh, gh),
+        # --- 更新地址：GitHub releases 页面（mirror 校验 / 展示）---
+        (up_gh, releases_page),
+        # --- mirror 校验：把 RELEASES_PAGE/download/ 前缀改成 WEBSITE/，
+        # 使 independent.json 里的 CNB raw 下载字段能通过校验成为备用下载源 ---
+        ('it.startsWith("$RELEASES_PAGE/download/") && it.endsWith("/$file")',
+         'it.startsWith("$WEBSITE/") && it.endsWith("/$file")'),
         # --- lite trustedPackage 里的裸 host/path 校验（无协议头）---
-        # 把 pages.dev 分支的 host 改成 github 且路径指向本仓库 releases，
-        # 再把官方 github 分支路径也指向本仓库；两行最终一致，可正常编译（重复条件无害）。
+        # 两行都改成 CNB host + /-/git/raw/<branch>/ 路径前缀（整行替换，保证 host/path 一致）。
         ('u.host == "halo-tv.pages.dev" && u.path.startsWith("/updates/")',
-         f'u.host == "github.com" && u.path.startsWith("/{owner}/{repo}/releases/download/")'),
-        (f'u.path.startsWith("/{up_owner}/{up_repo}/releases/download/")',
-         f'u.path.startsWith("/{owner}/{repo}/releases/download/")'),
-        # --- 去掉 /updates/ 路径段：release 资产是平铺的，没有 updates/ 子目录 ---
+         f'u.host == "{cnb_host}" && u.path.startsWith("/{cnb_owner}/{cnb_repo}/-/git/raw/{cnb_branch}/")'),
+        (f'u.host == "github.com" && u.path.startsWith("/{up_owner}/{up_repo}/releases/download/")',
+         f'u.host == "{cnb_host}" && u.path.startsWith("/{cnb_owner}/{cnb_repo}/-/git/raw/{cnb_branch}/")'),
+        # --- 去掉 /updates/ 路径段：CNB raw 文件平铺在分支根目录 ---
         ('$WEBSITE/updates/', '$WEBSITE/'),
         ('WEBSITE + "/updates/', 'WEBSITE + "/'),
         (f'{website}/updates/', f'{website}/'),
@@ -140,32 +154,51 @@ def apply_replacements(src_root: Path, cfg: dict, owner: str, repo: str) -> dict
 
 def write_signing(src_root: Path, cfg: dict, keystore_b64: str, store_pw: str,
                   alias: str, key_pw: str) -> None:
-    """把 CI Secrets 还原成 local/ 下的 keystore 与签名属性文件。"""
+    """把 CI Secrets 还原成 local/ 下的 keystore 与签名属性文件。
+
+    注意：make_keystore.py 用 JDK 21 的 keytool 生成，默认格式是 PKCS12（虽然扩展名
+    叫 .jks）。PKCS12 的私钥密码必须与 store 密码相同，否则 AGP 在 :lite:packageRelease
+    读私钥时会抛 "Given final block not properly padded"。
+
+    GitHub 上单独配置的 SIGNING_KEY_PASSWORD 一旦与 SIGNING_STORE_PASSWORD 不一致
+    （复制时多带空格/换行、手误等），就会触发该错误。这里统一让 keyPassword 跟随
+    storePassword——这份 keystore 生成时两者本就相同，因此不影响正确性，同时消除
+    Secret 配错导致构建失败的风险。
+    """
     import base64
     local = src_root / "local"
     local.mkdir(parents=True, exist_ok=True)
     jks = local / "whitelist.jks"
     jks.write_bytes(base64.b64decode(keystore_b64))
+
+    # PKCS12 要求 key 密码 == store 密码；忽略外部传入的 key_pw，避免其配错。
+    effective_key_pw = store_pw
     props = (
         f"storeFile=whitelist.jks\n"
         f"storePassword={store_pw}\n"
         f"keyAlias={alias}\n"
-        f"keyPassword={key_pw}\n"
+        f"keyPassword={effective_key_pw}\n"
     )
     (local / "independent-signing.properties").write_text(props, encoding="utf-8")
 
 
 def gen_manifest(version: str, flavors: dict, owner: str, repo: str, tag: str,
-                 notes: str, out: Path) -> None:
-    """生成 independent.json：本仓库 Release 作为更新源。"""
-    gh = f"https://github.com/{owner}/{repo}"
+                 notes: str, out: Path, cfg: dict = None) -> None:
+    """生成 independent.json：CNB raw 作为唯一更新源。"""
+    if cfg and "cnb" in cfg:
+        cnb = cfg["cnb"]
+        base = f"https://{cnb['host']}/{cnb['owner']}/{cnb['repo']}/-/git/raw/{cnb['branch']}"
+    else:
+        base = f"https://github.com/{owner}/{repo}/releases/download/{tag}"
     packages = {}
     for flavor, info in flavors.items():
         packages[flavor] = {
             "versionCode": info["versionCode"],
             "minSdk": info["minSdk"],
             "sha256": info["sha256"],
-            "github": f"{gh}/releases/download/{tag}/HaloTV-bytv-{version}-{flavor}.apk",
+            # 字段名保留 "github"（源码 readWebsiteRelease 读的就是这个 key），
+            # 值改为 CNB raw 直链，作为 mirror；主下载路径由 $WEBSITE 拼出，同样是 CNB。
+            "github": f"{base}/HaloTV-bytv-{version}-{flavor}.apk",
         }
     manifest = {
         "schema": 1,
@@ -220,7 +253,7 @@ def main() -> int:
 
     if args.manifest_out and args.flavor_info:
         gen_manifest(args.version, json.loads(args.flavor_info), args.repo_owner,
-                     args.repo_name, args.tag, args.notes, Path(args.manifest_out))
+                     args.repo_name, args.tag, args.notes, Path(args.manifest_out), cfg)
         print(f"[transform] 已生成 {args.manifest_out}")
     return 0
 
