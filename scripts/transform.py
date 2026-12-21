@@ -86,10 +86,17 @@ def apply_replacements(src_root: Path, cfg: dict, owner: str, repo: str) -> dict
     cnb_owner = cnb["owner"]
     cnb_repo = cnb["repo"]
     cnb_branch = cnb["branch"]
-    # TV 端 WEBSITE 常量：CNB raw 基址，APK/JSON 直接放在分支根目录
+    # TV 端 WEBSITE 常量：CNB raw 基址，仅 independent.json 放此处（更新检测固定入口）
     website = f"https://{cnb_host}/{cnb_owner}/{cnb_repo}/-/git/raw/{cnb_branch}"
-    # mirror 校验用的 releases 前缀也改成 CNB raw，使 independent.json 的下载字段可通过校验
-    releases_page = website
+    # APK 已全部发布到 CNB Release 附件，下载直链形如：
+    #   https://<host>/<owner>/<repo>/-/releases/download/<tag>/<file>
+    # 固定 tag 直链可匿名下载（latest 软 tag 不被 CNB 支持）。
+    release_download_prefix = (
+        f"https://{cnb_host}/{cnb_owner}/{cnb_repo}/-/releases/download/"
+    )
+    # RELEASES_PAGE 供源码里 mirrors 校验/展示使用。源码原文为 up_gh + "/releases"，
+    # 这里给不含 /releases 的仓库基址，替换后自然得到正确的 /-/releases 结尾。
+    releases_page = f"https://{cnb_host}/{cnb_owner}/{cnb_repo}/-"
 
     upstream = cfg["upstream"]
     up_owner, up_repo = upstream["owner"], upstream["repo"]
@@ -112,16 +119,24 @@ def apply_replacements(src_root: Path, cfg: dict, owner: str, repo: str) -> dict
         (up_website, website),
         # --- 更新地址：GitHub releases 页面（mirror 校验 / 展示）---
         (up_gh, releases_page),
-        # --- mirror 校验：把 RELEASES_PAGE/download/ 前缀改成 WEBSITE/，
-        # 使 independent.json 里的 CNB raw 下载字段能通过校验成为备用下载源 ---
+        # --- mirror 校验：independent.json 的 github 字段现在是 CNB Release
+        # 附件直链，把校验前缀从 RELEASES_PAGE/download/ 改成 release 下载前缀，
+        # 使该直链能通过校验成为有效下载源 ---
         ('it.startsWith("$RELEASES_PAGE/download/") && it.endsWith("/$file")',
-         'it.startsWith("$WEBSITE/") && it.endsWith("/$file")'),
+         f'it.startsWith("{release_download_prefix}") && it.endsWith("/$file")'),
+        # --- 主下载 URL：原来拼 "$WEBSITE/$file"（指向 raw 的 APK，已不存在），
+        # 改为优先用 manifest 的 github 字段（release 直链），校验失败才回退 raw ---
+        ('Release(version, "$WEBSITE/updates/$file", json.optString("notes").take(16_000), mirror, sha, code,',
+         'Release(version, mirror ?: "$WEBSITE/updates/$file", json.optString("notes").take(16_000), mirror, sha, code,'),
+        # lite：主 URL 改由 github(release 直链) 提供，raw 路径降级为兜底放第二位
+        ('val urls = arrayListOf(LiteReleasePolicy.WEBSITE + "/updates/HaloTV-$version-lite.apk")\n        asset.optString("github").takeIf(LiteReleasePolicy::trustedPackage)?.let { urls.add(it) }',
+         'val urls = arrayListOf<String>()\n        asset.optString("github").takeIf(LiteReleasePolicy::trustedPackage)?.let { urls.add(it) }\n        urls.add(LiteReleasePolicy.WEBSITE + "/updates/HaloTV-$version-lite.apk")'),
         # --- lite trustedPackage 里的裸 host/path 校验（无协议头）---
-        # 两行都改成 CNB host + /-/git/raw/<branch>/ 路径前缀（整行替换，保证 host/path 一致）。
+        # 改成 CNB host + /-/releases/download/ 路径前缀，允许 release 附件直链。
         ('u.host == "halo-tv.pages.dev" && u.path.startsWith("/updates/")',
-         f'u.host == "{cnb_host}" && u.path.startsWith("/{cnb_owner}/{cnb_repo}/-/git/raw/{cnb_branch}/")'),
+         f'u.host == "{cnb_host}" && u.path.startsWith("/{cnb_owner}/{cnb_repo}/-/releases/download/")'),
         (f'u.host == "github.com" && u.path.startsWith("/{up_owner}/{up_repo}/releases/download/")',
-         f'u.host == "{cnb_host}" && u.path.startsWith("/{cnb_owner}/{cnb_repo}/-/git/raw/{cnb_branch}/")'),
+         f'u.host == "{cnb_host}" && u.path.startsWith("/{cnb_owner}/{cnb_repo}/-/releases/download/")'),
         # --- 去掉 /updates/ 路径段：CNB raw 文件平铺在分支根目录 ---
         ('$WEBSITE/updates/', '$WEBSITE/'),
         ('WEBSITE + "/updates/', 'WEBSITE + "/'),
@@ -184,10 +199,11 @@ def write_signing(src_root: Path, cfg: dict, keystore_b64: str, store_pw: str,
 
 def gen_manifest(version: str, flavors: dict, owner: str, repo: str, tag: str,
                  notes: str, out: Path, cfg: dict = None) -> None:
-    """生成 independent.json：CNB raw 作为唯一更新源。"""
+    """生成 independent.json：manifest 走 raw 固定地址，APK 走 CNB Release 附件直链。"""
     if cfg and "cnb" in cfg:
         cnb = cfg["cnb"]
-        base = f"https://{cnb['host']}/{cnb['owner']}/{cnb['repo']}/-/git/raw/{cnb['branch']}"
+        base = (f"https://{cnb['host']}/{cnb['owner']}/{cnb['repo']}"
+                f"/-/releases/download/{tag}")
     else:
         base = f"https://github.com/{owner}/{repo}/releases/download/{tag}"
     packages = {}
@@ -197,7 +213,7 @@ def gen_manifest(version: str, flavors: dict, owner: str, repo: str, tag: str,
             "minSdk": info["minSdk"],
             "sha256": info["sha256"],
             # 字段名保留 "github"（源码 readWebsiteRelease 读的就是这个 key），
-            # 值改为 CNB raw 直链，作为 mirror；主下载路径由 $WEBSITE 拼出，同样是 CNB。
+            # 值为 CNB Release 附件直链（可匿名下载）；TV 端已改为优先用此字段下载。
             "github": f"{base}/HaloTV-bytv-{version}-{flavor}.apk",
         }
     manifest = {

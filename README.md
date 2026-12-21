@@ -88,19 +88,28 @@ git push -u origin main
 | `HaloTV-bytv-5.0-guard.apk` | 守护版（无 HOME 声明，靠无障碍接管） |
 | `HaloTV-bytv-5.0-standard.apk` | 标准版（声明 HOME，本场景使用） |
 | `HaloTV-bytv-5.0-lite.apk` | 精简版（`com.bytv.launcher`，与标准/守护版互斥安装） |
-| `independent.json` | 更新清单，指向本仓库 Release 资产 |
+| `independent.json` | 更新清单，APK 下载字段指向本 Release 的附件直链 |
 | `SHA256SUMS.txt` | 所有产物校验和 |
 | `HaloTV-5.0-source.zip` | 官方原版源码，方便回溯 |
 
+> 产物发布分两处：**全部产物作为 CNB Release 附件**按 tag 保留（历史版本可回溯），
+> 另把 `independent.json` 单独推到 CNB `main` 分支作为 TV 端固定检测入口。
+> APK 不再放到 raw 分支。
+
 ## TV 端在线更新如何生效
 
-改造后，TV 上的 HaloTV 会把更新源指向本仓库：
+改造后，TV 上的 HaloTV 更新源指向 CNB：
 
-- 主路径读 `https://github.com/<owner>/<repo>/releases/latest/download/independent.json`；
-- 按 flavor 找到对应 APK 的 sha256/versionCode，走同一 Release 下载；
+- 固定地址读清单：`https://cnb.cool/libs_repo/halotv-bytv/-/git/raw/main/independent.json`；
+- 清单里 `packages.<flavor>.github` 是 CNB Release 附件直链
+  （`https://cnb.cool/.../-/releases/download/<tag>/<file>.apk`，可匿名下载）；
+  TV 端优先用该直链下载 APK，raw 路径仅作兜底；
+- 按 flavor 用清单里的 sha256 / versionCode 校验；versionCode 由 CI **从实际 APK 读取**，不再硬编码，
+  避免"有新版却提示无更新"；
 - 签名校验要求 APK 与已安装版本同签名（就是上面固定的证书）。
 
-因此只要 CI 用同一 keystore 发布，TV 端就能感知并更新到新版本。
+CNB 不支持匿名的 `latest` 软 tag / latest-release API，因此清单必须留在固定 raw 地址；
+APK 下载才走带 tag 的 Release 直链。
 
 ## Workflow 记录清理
 

@@ -251,25 +251,31 @@ jobs:
       - name: 生成 independent.json 与校验和
         env:
           VERSION: ${{ needs.detect.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           python - <<'PY'
-          import hashlib, json, os
+          import hashlib, json, os, re, subprocess
           from pathlib import Path
           version = os.environ['VERSION']
+          tag = os.environ['TAG']
           cfg = json.load(open(os.environ['CONFIG']))
           prefix = cfg['fork']['apk_prefix']
           cnb = cfg['cnb']
-          # TV 端只从 CNB raw 更新/下载，下载字段与 $WEBSITE 拼接保持一致
+          # APK 下载固定走 CNB Release 附件直链（带 tag，可匿名下载）；
+          # independent.json 本身仍放 raw 固定地址供 TV 端读取。
           base = f"https://{cnb['host']}/{cnb['owner']}/{cnb['repo']}/-/git/raw/{cnb['branch']}"
+          rel_base = f"https://{cnb['host']}/{cnb['owner']}/{cnb['repo']}/-/releases/download/{tag}"
+          aapt2 = sorted(Path(os.environ['ANDROID_SDK_ROOT']).glob('build-tools/*/aapt2'))[-1]
           flavors = {}
-          # minSdk / versionCode 与官方保持一致
-          meta = {'guard':421,'standard':421,'lite':259}
-          minsdk= {'guard':21,'standard':21,'lite':14}
           for fl in ['guard','standard','lite']:
               apk = Path(f'artifacts/{prefix}-{version}-{fl}.apk')
               h = hashlib.sha256(apk.read_bytes()).hexdigest()
-              flavors[fl] = {'versionCode':meta[fl],'minSdk':minsdk[fl],'sha256':h,
-                             'github':f'{base}/{prefix}-{version}-{fl}.apk'}
+              # versionCode / minSdk 从实际 APK 读取，不再硬编码——根治"显示无更新"
+              badging = subprocess.check_output([str(aapt2),'dump','badging',str(apk)], text=True, stderr=subprocess.DEVNULL)
+              code = re.search(r"versionCode='(\d+)'", badging).group(1)
+              minsdk = re.search(r"sdkVersion:'(\d+)'", badging).group(1)
+              flavors[fl] = {'versionCode':int(code),'minSdk':int(minsdk),'sha256':h,
+                             'github':f'{rel_base}/{prefix}-{version}-{fl}.apk'}
           notes = Path('release_notes.txt').read_text(encoding='utf-8') if Path('release_notes.txt').exists() else ''
           man = {'schema':1,'version':version,'distribution':'independent','notes':notes[:16000],'packages':flavors}
           Path('artifacts/independent.json').write_text(json.dumps(man,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -321,6 +327,13 @@ jobs:
           name: cnb-mirror
           path: mirror
 
+      # 下载 detect 阶段生成的 release 正文，作为 CNB Release 的 body
+      - name: 下载 release 正文
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-notes
+          path: .
+
       - name: 读取 CNB 配置
         id: cnbcfg
         run: |
@@ -333,37 +346,30 @@ jobs:
           echo "repo=$REPO" >> "$GITHUB_OUTPUT"
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
 
-      - name: 构造镜像仓库内容
+      - name: 发布到 CNB Release（历史版本可回溯）
         env:
-          VERSION: ${{ needs.build.outputs.version }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           CNB_HOST: ${{ steps.cnbcfg.outputs.host }}
           CNB_OWNER: ${{ steps.cnbcfg.outputs.owner }}
           CNB_REPO: ${{ steps.cnbcfg.outputs.repo }}
-          CNB_BRANCH: ${{ steps.cnbcfg.outputs.branch }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -e
-          STAGE=mirror-stage
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE"
-          # APK / independent.json / SHA256SUMS / 源码 zip 平铺到根目录，
-          # 与 TV 端 $WEBSITE/HaloTV-bytv-<ver>-<flavor>.apk 的拼法一一对应
-          cp mirror/*.apk "$STAGE/"
-          cp mirror/independent.json "$STAGE/"
-          cp mirror/SHA256SUMS.txt "$STAGE/"
-          cp mirror/*-source.zip "$STAGE/"
-          cat > "$STAGE/README.md" <<EOF
-          # HaloTV-bytv CNB 镜像
+          REPO="${CNB_OWNER}/${CNB_REPO}"
+          # 全部产物（APK / manifest / 校验和 / 源码包）作为 Release 附件，
+          # 每个版本独立保留，可按 tag 回溯；APK 下载直链即来自此 Release。
+          ASSETS=""
+          for f in mirror/*.apk mirror/independent.json mirror/SHA256SUMS.txt mirror/*-source.zip; do
+            [ -f "$f" ] && ASSETS="$ASSETS --asset $f"
+          done
+          python scripts/cnb_release.py \
+            --repo "$REPO" --token "$CNB_TOKEN" \
+            --tag "$TAG" --name "HaloTV-bytv $VERSION" \
+            --body-file release_notes.txt $ASSETS
+          echo "=== 已发布 Release https://${CNB_HOST}/${REPO}/-/releases/tag/${TAG} ==="
 
-          本仓库由 GitHub Actions 自动同步，仅作为 HaloTV-bytv 的更新/下载镜像。
-
-          - 当前版本：$VERSION
-          - 更新清单：$CNB_HOST/$CNB_OWNER/$CNB_REPO/-/git/raw/$CNB_BRANCH/independent.json
-          - 上游源码：https://github.com/laboratorys/halotv-bytv
-          EOF
-          echo "=== 镜像内容 ==="
-          ls -lh "$STAGE"/
-
-      - name: Force push 到 CNB 仓库分支
+      - name: 推送 independent.json 到 raw 固定地址（TV 端检测入口）
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           CNB_HOST: ${{ steps.cnbcfg.outputs.host }}
@@ -373,16 +379,26 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -e
-          STAGE=mirror-stage
+          STAGE=manifest-stage
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          # 只保留 manifest：APK 已全部走 Release，raw 分支仅作更新检测固定入口
+          cp mirror/independent.json "$STAGE/"
+          cat > "$STAGE/README.md" <<EOF
+          # HaloTV-bytv 更新清单镜像
+
+          APK 与历史版本见 Releases：https://${CNB_HOST}/${CNB_OWNER}/${CNB_REPO}/-/releases
+          更新清单（TV 端固定检测地址）：${CNB_HOST}/${CNB_OWNER}/${CNB_REPO}/-/git/raw/${CNB_BRANCH}/independent.json
+          当前版本：$VERSION
+          EOF
           cd "$STAGE"
           git init -b "$CNB_BRANCH"
           git config user.name "CI Bot"
           git config user.email "ci@local"
           git add -A
-          git commit -m "mirror: HaloTV-bytv $VERSION"
-          # 用户名固定 cnb，密码为访问令牌；force push 保证分支只有最新产物
+          git commit -m "manifest: HaloTV-bytv $VERSION"
           git push --force "https://cnb:${CNB_TOKEN}@${CNB_HOST}/${CNB_OWNER}/${CNB_REPO}.git" "$CNB_BRANCH"
-          echo "=== 已同步到 https://${CNB_HOST}/${CNB_OWNER}/${CNB_REPO} 分支 ${CNB_BRANCH} ==="
+          echo "=== manifest 已推送到 https://${CNB_HOST}/${CNB_OWNER}/${CNB_REPO} 分支 ${CNB_BRANCH} ==="
 
   # ---------------------------------------------------------------- 清理旧记录
   cleanup:
