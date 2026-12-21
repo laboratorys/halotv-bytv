@@ -357,6 +357,7 @@ jobs:
           CNB_HOST: ${{ steps.cnbcfg.outputs.host }}
           CNB_OWNER: ${{ steps.cnbcfg.outputs.owner }}
           CNB_REPO: ${{ steps.cnbcfg.outputs.repo }}
+          CNB_BRANCH: ${{ steps.cnbcfg.outputs.branch }}
           VERSION: ${{ needs.build.outputs.version }}
           TAG: ${{ needs.build.outputs.tag }}
         run: |
@@ -371,7 +372,7 @@ jobs:
           python scripts/cnb_release.py \
             --repo "$REPO" --token "$CNB_TOKEN" \
             --tag "$TAG" --name "HaloTV-bytv $VERSION" \
-            --body-file release_notes.txt $ASSETS
+            --target "$CNB_BRANCH" --body-file release_notes.txt $ASSETS
           echo "=== 已发布 Release https://${CNB_HOST}/${REPO}/-/releases/tag/${TAG} ==="
 
       - name: 推送 independent.json 到 raw 固定地址（TV 端检测入口）

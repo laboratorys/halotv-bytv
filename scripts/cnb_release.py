@@ -16,7 +16,8 @@ API（见 https://api.cnb.cool/swagger.json）：
 
 用法：
   python cnb_release.py --repo libs_repo/halotv-bytv --token "$CNB_TOKEN" \
-      --tag v5.2-bytv --name "HaloTV-bytv 5.2" --body-file release_notes.txt \
+      --tag v5.2-bytv --name "HaloTV-bytv 5.2" --target main \
+      --body-file release_notes.txt \
       --asset artifacts/HaloTV-bytv-5.2-standard.apk \
       --asset artifacts/independent.json
 """
@@ -77,7 +78,7 @@ def find_release_by_tag(repo: str, tag: str, token: str):
     return unwrap(data)
 
 
-def create_release(repo: str, tag: str, name: str, body: str, token: str):
+def create_release(repo: str, tag: str, name: str, body: str, token: str, target: str):
     payload = {
         "tag_name": tag,
         "name": name,
@@ -85,12 +86,14 @@ def create_release(repo: str, tag: str, name: str, body: str, token: str):
         "draft": False,
         "prerelease": False,
         "make_latest": "true",
+        # CNB 实际要求必填（swagger 未标注 required），值为目标分支名或 commit hash
+        "target_commitish": target,
     }
     status, data = request("POST", f"/{repo}/-/releases", token, body=payload, expect=201)
     return unwrap(data)
 
 
-def ensure_release(repo: str, tag: str, name: str, body: str, token: str):
+def ensure_release(repo: str, tag: str, name: str, body: str, token: str, target: str):
     try:
         rel = find_release_by_tag(repo, tag, token)
         if rel and rel.get("id"):
@@ -98,7 +101,7 @@ def ensure_release(repo: str, tag: str, name: str, body: str, token: str):
             return rel
     except RuntimeError as e:
         print(f"[cnb-release] 未找到已有 Release，将创建: {e}")
-    rel = create_release(repo, tag, name, body, token)
+    rel = create_release(repo, tag, name, body, token, target)
     print(f"[cnb-release] 已创建 Release: {tag} (id={rel.get('id')})")
     return rel
 
@@ -144,6 +147,7 @@ def main() -> int:
     ap.add_argument("--name", required=True)
     ap.add_argument("--body-file", default="")
     ap.add_argument("--body", default="")
+    ap.add_argument("--target", default="main", help="target_commitish，目标分支名或 commit hash（CNB 必填）")
     ap.add_argument("--asset", action="append", default=[], help="可重复指定附件路径")
     ap.add_argument("--ttl", type=int, default=0, help="附件保留天数，0=永久")
     args = ap.parse_args()
@@ -153,7 +157,7 @@ def main() -> int:
     if args.body_file and Path(args.body_file).exists():
         body = Path(args.body_file).read_text(encoding="utf-8")
 
-    rel = ensure_release(args.repo, args.tag, args.name, body, token)
+    rel = ensure_release(args.repo, args.tag, args.name, body, token, args.target)
     release_id = str(rel.get("id") or "")
     if not release_id:
         raise RuntimeError(f"Release 响应无 id: {str(rel)[:400]}")
