@@ -123,19 +123,14 @@ def upload_asset(repo: str, release_id: str, path: Path, token: str, ttl: int = 
     request("PUT", upload_url, "", raw=path.read_bytes(),
             headers={"Content-Type": "application/octet-stream"}, expect=200)
 
-    # verify_url 形如 /{repo}/-/releases/{id}/asset-upload-confirmation/{token}/{asset_path}
-    # 用 swagger 定义的确认端点重建，避免依赖 verify_url 是否含 host/查询串。
-    marker = "/asset-upload-confirmation/"
-    if marker in verify_url:
-        tail = verify_url.split(marker, 1)[1].lstrip("/")
-        upload_token, _, asset_path = tail.partition("/")
-        confirm_path = (
-            f"/{repo}/-/releases/{release_id}/asset-upload-confirmation/"
-            f"{urllib.parse.quote(upload_token, safe='')}/{urllib.parse.quote(asset_path, safe='')}"
-        )
-    else:
-        confirm_path = verify_url
-    request("POST", f"{confirm_path}?ttl={ttl}", token, expect=200)
+    # verify_url 是 CNB 返回的完整确认端点：路径里的 asset_path 已按 CNB 规则
+    # 编码（如 %2F），尾部已带 ?ttl=0 查询串。必须原样 POST，不要自行解析重建
+    # 或对 asset_path 二次 quote —— 否则 %2F 会变成 %252F、?ttl=0 被吞进路径，
+    # CNB 会返回 "invalid asset path"。
+    confirm_url = verify_url
+    if "?" not in confirm_url:
+        confirm_url = f"{confirm_url}?ttl={ttl}"
+    request("POST", confirm_url, token, expect=200)
     print(f"[cnb-release] 已上传附件: {path.name} ({size} bytes)")
 
 
