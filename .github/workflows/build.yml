@@ -272,8 +272,13 @@ jobs:
               h = hashlib.sha256(apk.read_bytes()).hexdigest()
               # versionCode / minSdk 从实际 APK 读取，不再硬编码——根治"显示无更新"
               badging = subprocess.check_output([str(aapt2),'dump','badging',str(apk)], text=True, stderr=subprocess.DEVNULL)
-              code = re.search(r"versionCode='(\d+)'", badging).group(1)
-              minsdk = re.search(r"sdkVersion:'(\d+)'", badging).group(1)
+              m_code = re.search(r"versionCode='(\d+)'", badging)
+              if not m_code:
+                  raise RuntimeError(f"无法从 {apk} 读取 versionCode")
+              code = m_code.group(1)
+              # aapt2 输出字段是 minSdkVersion:'21'（大写 S），兼容旧写法 sdkVersion 并回退
+              m_min = re.search(r"minSdkVersion:'(\d+)'", badging) or re.search(r"sdkVersion:'(\d+)'", badging)
+              minsdk = m_min.group(1) if m_min else 21
               flavors[fl] = {'versionCode':int(code),'minSdk':int(minsdk),'sha256':h,
                              'github':f'{rel_base}/{prefix}-{version}-{fl}.apk'}
           notes = Path('release_notes.txt').read_text(encoding='utf-8') if Path('release_notes.txt').exists() else ''
