@@ -33,20 +33,28 @@ def load_config(path: Path) -> dict:
 
 
 def unpack(source_zip: Path, out_dir: Path) -> Path:
-    """解压 source.zip，返回源码根目录（自动识别是否带一层顶层目录）。"""
+    """解压 source.zip 到 out_dir，保证 out_dir 本身就是源码根目录。
+
+    官方 source.zip 有时平铺（如 5.x），有时多包一层顶层目录（如 6.0 的
+    HaloTV-6.0-498-329/）。workflow 后续步骤写死 work/source 路径，因此这里
+    必须把顶层目录内容上移到 out_dir，而不是返回子目录。
+    """
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(source_zip) as z:
         z.extractall(out_dir)
-    # 官方 zip 可能直接是文件，也可能包了一层目录
     if (out_dir / "app" / "build.gradle.kts").exists():
         return out_dir
     candidates = [d for d in out_dir.iterdir()
                   if d.is_dir() and (d / "app" / "build.gradle.kts").exists()]
     if not candidates:
         raise RuntimeError("源码包中找不到 app/build.gradle.kts，源码结构异常")
-    return candidates[0]
+    root = candidates[0]
+    for item in root.iterdir():
+        shutil.move(str(item), str(out_dir / item.name))
+    root.rmdir()
+    return out_dir
 
 
 def iter_text_files(root: Path):
